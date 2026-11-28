@@ -56,15 +56,14 @@ class LLMClient:
     - 支持多供应商配置
     """
 
-    # 供应商级 fallback 映射：当前 profile 失败且错误分类 fallback_eligible
-    # （auth/quota/供应商排队超时等）时切换到目标 profile 重试一次。
-    # 方向是双向的：opencode_go 故障 → 官方 DeepSeek；官方 DeepSeek 故障 → magua 网关。
-    # 普通限流、连接错误和服务端 5xx 不会静默改走另一家供应商。
+    # 默认沿用错误分类的 fallback_eligible。启用 fallback_on_failure 的
+    # profile 还可在重试耗尽或收到其他上游拒绝时切换供应商。
     _API_KEY_FALLBACK_PROFILES = {
         "opencode_go_deepseek_pro": "deepseek_official_chat",
         "opencode_go_deepseek_flash": "deepseek_official_flash",
         "deepseek_official_flash": "magua_deepseek_flash",
         "deepseek_official_flash_vision": "magua_deepseek_flash",
+        "magua_swe2": "deepseek_official_flash_low",
     }
     
     def __init__(
@@ -167,6 +166,7 @@ class LLMClient:
         self.max_concurrent = runtime_config.max_concurrent
         self.extra_body = runtime_config.extra_body
         self.reasoning_effort = runtime_config.reasoning_effort
+        self.fallback_on_failure = runtime_config.fallback_on_failure
         self.backend = runtime_config.backend
         self.vision = getattr(runtime_config, 'vision', False)
         self.force_stream = getattr(runtime_config, 'force_stream', False)
@@ -178,9 +178,14 @@ class LLMClient:
             raise ValueError(f"缺少API密钥，请为 profile {self.api_name} 配置 api_key")
         
         # 初始化异步客户端
+        # 启用故障备援时，由本层统一决定重试和切换时机。
+        sdk_options = {"max_retries": 0} if self.fallback_on_failure else {}
+        if self.runtime_config.timeout is not None:
+            sdk_options["timeout"] = self.runtime_config.timeout
         self.client = AsyncOpenAI(
             api_key=resolved_api_key,
-            base_url=runtime_config.api_url
+            base_url=runtime_config.api_url,
+            **sdk_options,
         )
         
         # 初始化追踪器
@@ -265,11 +270,23 @@ class LLMClient:
         """获取当前时间戳（ISO 8601格式）"""
         return datetime.utcnow().isoformat() + 'Z'
 
-    def _fallback_profile_for_error(self, classification: LLMErrorClassification) -> Optional[str]:
+    def _fallback_profile_for_error(
+        self, classification: LLMErrorClassification, *, retries: int = 0
+    ) -> Optional[str]:
         """返回当前 profile 对应的 fallback profile；不可 fallback 的错误返回 None。"""
-        if not classification.fallback_eligible:
+        fallback_profile = self._API_KEY_FALLBACK_PROFILES.get(self.api_name)
+        if not getattr(self, "fallback_on_failure", False):
+            return fallback_profile if classification.fallback_eligible else None
+
+        if classification.status_code in {400, 422}:
             return None
-        return self._API_KEY_FALLBACK_PROFILES.get(self.api_name)
+        if classification.retryable:
+            return fallback_profile if retries >= self.max_retries else None
+        if classification.fallback_eligible or classification.kind in {
+            "permission_denied", "not_found", "api_error",
+        }:
+            return fallback_profile
+        return None
 
     def _fallback_log_file(self) -> Optional[str]:
         if self.tracker:
@@ -278,13 +295,18 @@ class LLMClient:
 
     def _build_fallback_client(self, profile_name: str) -> "LLMClient":
         """创建 fallback profile 客户端，不继承原供应商的 endpoint/key。"""
+        retry_options = {}
+        if not getattr(self, "fallback_on_failure", False):
+            retry_options = {
+                "max_retries": self.max_retries,
+                "retry_base_delay": self.retry_base_delay,
+            }
         return LLMClient.from_profile(
             profile_name,
             log_file=self._fallback_log_file(),
             enable_tracking=self.enable_tracking,
-            max_retries=self.max_retries,
-            retry_base_delay=self.retry_base_delay,
             backend=self.backend,
+            **retry_options,
         )
 
     def _record_fallback_event(
@@ -318,6 +340,7 @@ class LLMClient:
     async def _run_completion_fallback(
         self,
         classification: LLMErrorClassification,
+        fallback_profile: str,
         *,
         prompt: str,
         model: Optional[str],
@@ -326,10 +349,7 @@ class LLMClient:
         metadata: Optional[Dict[str, Any]],
         max_tokens: Optional[int],
         system_prompt: Optional[str] = None,
-    ) -> Optional[LLMResponse]:
-        fallback_profile = self._fallback_profile_for_error(classification)
-        if not fallback_profile:
-            return None
+    ) -> LLMResponse:
         print(
             f"[{self.api_name}] 检测到 {classification.kind}，"
             f"切换 fallback profile: {fallback_profile}"
@@ -996,6 +1016,7 @@ class LLMClient:
                     if fallback_profile:
                         fallback_response = await self._run_completion_fallback(
                             classification,
+                            fallback_profile,
                             prompt=prompt,
                             model=model,
                             temperature=temperature,
@@ -1016,10 +1037,11 @@ class LLMClient:
                 last_classification = classification
                 last_error = f"{classification.kind}: {classification.message}"
 
-                fallback_profile = self._fallback_profile_for_error(classification)
+                fallback_profile = self._fallback_profile_for_error(classification, retries=retries)
                 if fallback_profile:
                     fallback_response = await self._run_completion_fallback(
                         classification,
+                        fallback_profile,
                         prompt=prompt,
                         model=model,
                         temperature=temperature,

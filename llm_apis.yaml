@@ -125,6 +125,23 @@ apis:
     max_retries: 5
     retry_base_delay: 1
 
+  deepseek_official_flash_low:
+    reasoning_effort: low
+    extra_body:
+      thinking:
+        type: enabled
+    provider: deepseek_official
+    family: deepseek
+    protocol: openai_chat
+    base_url: https://api.deepseek.com
+    api_key_env: DEEPSEEK_API_KEY
+    default_model: deepseek-flash
+    model_aliases:
+      "devin/swe-2": deepseek-flash
+    temperature: 0.3
+    max_retries: 5
+    retry_base_delay: 1
+
   # 2026-08-21 上线的视觉版（与 v4-flash 逐格同价，每图计费封顶 ~384 token）
   # thinking 默认开启——报告生成需要写作质量，不传 extra_body 关闭
   # vision: true 声明该 profile 的模型接受图片输入（v4.1 flash 原生多模态），
@@ -188,6 +205,20 @@ apis:
     max_retries: 5
     retry_base_delay: 1
 
+  magua_swe2:
+    provider: magua
+    family: swe
+    protocol: openai_chat
+    base_url: https://llm.magua.dev/v1
+    api_key_env: MAGUA_SWE2_API_KEY
+    default_model: devin/swe-2
+    reasoning_effort: low
+    fallback_on_failure: true
+    timeout: 30
+    temperature: 0.3
+    max_retries: 1
+    retry_base_delay: 1
+
   # 本地 AntiGravity 网关（OpenAI 兼容），2026-09-16 接入；模型列表含
   # gemini-3.8-flash-high / gemini-3.7-flash-high 等 high/low/medium/tiered 变体。
   antigravity_gemini_38_flash_high:
@@ -202,9 +233,8 @@ apis:
     retry_base_delay: 1
 
 # Stage → API/Model/Temperature 路由映射
-# 说明：统一走 deepseek 官方直连（deepseek_official_flash），
-# 官方 context caching 自动生效且返回 prompt_cache_hit_tokens 计量字段；
-# opencode_go 等第三方网关是否透传缓存未验证，暂不作为主力路由。
+# 论文处理和词表生成使用 DeepSeek 官方直连，返回 prompt_cache_hit_tokens。
+# 段译使用 magua SWE-2，备援使用 DeepSeek Flash。
 stage_routing:
   metadata_extraction:
     api: deepseek_official_flash
@@ -235,8 +265,7 @@ stage_routing:
     model: deepseek-flash
     temperature: 0.7
   translation:
-    api: deepseek_official_flash
-    model: deepseek-flash
+    api: magua_swe2
     temperature: 0.3
   translation_glossary:
     api: deepseek_official_flash

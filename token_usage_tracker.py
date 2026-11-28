@@ -168,6 +168,14 @@ class ModelPricingConfig:
                 currency="CNY",
                 peak_multiplier=2.0,
             ),
+            "devin/swe-2": ModelPricing(
+                model_name="devin/swe-2",
+                input_price_per_million=1.0,
+                output_price_per_million=4.0,
+                cache_hit_input_price_per_million=0.02,
+                currency="CNY",
+                peak_multiplier=2.0,
+            ),
             "deepseek-v4-flash": ModelPricing(
                 model_name="deepseek-v4-flash",
                 input_price_per_million=1.0,

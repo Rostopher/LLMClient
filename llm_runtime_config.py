@@ -48,6 +48,8 @@ class LLMRuntimeConfig:
     force_stream: bool = False
     model_aliases: Optional[Dict[str, str]] = None
     source: str = "runtime"
+    fallback_on_failure: bool = False
+    timeout: Optional[float] = None
 
     def to_legacy_dict(self) -> Dict[str, Any]:
         """Return a dict compatible with the older llm_config.py shape."""
@@ -297,6 +299,7 @@ def resolve_runtime_config(
                 f"不在 model_list 中: {model_list}"
             )
 
+    profile_timeout = profile.get("timeout")
     return LLMRuntimeConfig(
         api_name=resolved_name,
         provider=str(provider or profile.get("provider", "unknown")),
@@ -320,6 +323,8 @@ def resolve_runtime_config(
         force_stream=resolved_force_stream,
         model_aliases=resolved_model_aliases,
         source="runtime",
+        fallback_on_failure=bool(profile.get("fallback_on_failure", False)),
+        timeout=_coerce_float(profile_timeout, "timeout") if profile_timeout is not None else None,
     )
 
 

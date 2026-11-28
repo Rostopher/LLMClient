@@ -421,10 +421,11 @@ async def get_completion(
             last_classification = classification
             last_error = f"{classification.kind}: {classification.message}"
 
-            fallback_profile = client._fallback_profile_for_error(classification)
+            fallback_profile = client._fallback_profile_for_error(classification, retries=retries)
             if fallback_profile:
                 fallback_response = await client._run_completion_fallback(
                     classification,
+                    fallback_profile,
                     prompt=prompt,
                     model=model,
                     temperature=temperature,

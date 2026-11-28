@@ -113,6 +113,11 @@ def test_deepseek_peak_hour_pricing() -> None:
     assert weekend["peak_pricing_applied"] is False
     assert isclose(weekend["standard_cost"], off_peak["standard_cost"])
 
+    for at, flash_cost in ((_OFF_PEAK, off_peak), (_PEAK, peak), (_WEEKEND, weekend)):
+        swe_cost = pricing.calculate_cost(usage, "devin/swe-2", at=at)
+        assert swe_cost == flash_cost
+        assert swe_cost["currency"] == "CNY"
+
 
 def test_openai_cached_tokens_usage_shape() -> None:
     response = {

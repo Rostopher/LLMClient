@@ -50,6 +50,7 @@ apis:
         assert cfg.api_key == "profile-key"
         assert cfg.default_model == "gpt-5.5"
         assert cfg.temperature == 0.3
+        assert cfg.timeout is None
 
 
 def test_no_generic_provider_key_fallback() -> None:
