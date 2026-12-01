@@ -713,8 +713,17 @@ async def stream_events(
     pp_ai 的 thinking/text 块事件按 content_index 交错，但 delta 语义与 native
     的 reasoning_content/content 一致，直接顺序透传即可。流末回填 record_sink，
     schema 与 native 完全一致。
+
+    pp-ai 0.2.1 drops in-band SSE error frames with no choices. Report callers
+    that must detect these errors explicitly select the native backend.
     """
-    from .llm_client import _classify_stream_error, _stream_prompt_fields
+    from .llm_client import (
+        _INVALID_STREAM_FINISH_ERROR,
+        _INVALID_STREAM_FINISH_REASON,
+        _classify_stream_error,
+        _normalize_stream_finish_reason,
+        _stream_prompt_fields,
+    )
 
     _, openai_completions, _, _ = _pi()
 
@@ -775,14 +784,18 @@ async def stream_events(
 
         message = await event_stream.result()
         usage = _token_usage_from_pi(message.usage)
-        finish_reason = getattr(message, "raw_stop_reason", None)
-        if message.stop_reason in ("error", "aborted"):
+        finish_reason = _normalize_stream_finish_reason(getattr(message, "raw_stop_reason", None))
+        if finish_reason == _INVALID_STREAM_FINISH_REASON:
+            # pp_ai includes the unknown raw reason in its error message.
+            error_msg = _INVALID_STREAM_FINISH_ERROR
+        elif message.stop_reason in ("error", "aborted"):
             _raise_for_terminal(message, model_name)
-        # Older pp_ai versions may expose only the normalized stop reason.
-        if finish_reason is None:
-            finish_reason = message.stop_reason
-        if message.stop_reason not in {"stop", "toolUse", "length"}:
-            error_msg = "incomplete_stream: unsuccessful finish_reason"
+        elif finish_reason is None:
+            # Older pp_ai versions may expose only the normalized stop reason.
+            stop_reason = message.stop_reason
+            finish_reason = _normalize_stream_finish_reason("tool_calls" if stop_reason == "toolUse" else stop_reason)
+            if finish_reason is None or finish_reason == _INVALID_STREAM_FINISH_REASON:
+                error_msg = _INVALID_STREAM_FINISH_ERROR
 
     except Exception as e:
         error_classification = _classify_stream_error(e, call_record)

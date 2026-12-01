@@ -92,16 +92,21 @@ def _collect(monkeypatch, backend, tmp_path, handler, *, stage=STAGE):
     return events, records, messages
 
 
-@pytest.mark.parametrize("finish_reason", ["stop", "length", None])
-def test_report_stream_terminal_and_billing(backend, monkeypatch, tmp_path, finish_reason):
+@pytest.mark.parametrize("finish_reason", ["stop", "length", "tool_calls", "invalid", None])
+def test_report_stream_terminal_and_billing(backend, monkeypatch, tmp_path, finish_reason, capsys):
     request_bodies = []
 
     def handler(request):
         assert request.url.host == "api.deepseek.com"
-        request_bodies.append(json.loads(request.content))
+        body = json.loads(request.content)
+        request_bodies.append(body)
         chunks = [_choice(reasoning_content="consider"), _choice(content="report")]
         if finish_reason:
-            chunks += [_choice(finish_reason), USAGE, b"data: [DONE]\n\n"]
+            raw_finish_reason = finish_reason
+            if finish_reason == "invalid":
+                image = body["messages"][0]["content"][1]["image_url"]["url"]
+                raw_finish_reason = "unexpected terminal detail: " + image
+            chunks += [_choice(raw_finish_reason), USAGE, b"data: [DONE]\n\n"]
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Stream(chunks))
 
     events, (record,), messages = _collect(monkeypatch, backend, tmp_path, handler)
@@ -113,9 +118,14 @@ def test_report_stream_terminal_and_billing(backend, monkeypatch, tmp_path, fini
     assert events == [("reasoning", "consider"), ("content", "report")]
     assert record["api_name"] == "deepseek_official_flash_deep"
     assert record["stage"] == STAGE and record["finish_reason"] == finish_reason
-    assert record["status"] == ("success" if finish_reason == "stop" else "failure")
+    expected_status = "success" if finish_reason in {"stop", "tool_calls"} else "failure"
+    assert record["status"] == expected_status
     if finish_reason == "length":
         assert record["error"] == "output_truncated: finish_reason=length"
+    if finish_reason == "invalid":
+        assert record["error"] == "incomplete_stream: unsuccessful finish_reason"
+        assert "unexpected terminal detail" not in json.dumps(record)
+        assert "unexpected terminal detail" not in capsys.readouterr().out
     if finish_reason:
         usage = record["usage"]
         assert usage["prompt_tokens"] == 11 and usage["completion_tokens"] == 3
@@ -146,6 +156,44 @@ def test_report_stream_rejection_stays_official_and_does_not_echo_images(backend
     events, (record,), _ = _collect(monkeypatch, backend, tmp_path, handler)
     assert not events
     assert record["status"] == "failure" and record["error_classification"]["kind"] == "api_key_error"
+
+
+@pytest.mark.parametrize("stage, after_content", [(STAGE, True), (STAGE, False), ("chat_interaction", False)])
+def test_native_in_band_sse_error(monkeypatch, tmp_path, stage, after_content):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-only")
+    monkeypatch.setenv("MAGUA_API_KEY", "offline-only")
+    hosts = []
+
+    def handler(request):
+        hosts.append(request.url.host)
+        if request.url.host == "api.deepseek.com":
+            # DeepSeek-compatible HTTP 200 error frames may follow the usage footer.
+            chunks = [_choice(content="report"), _choice("stop"), USAGE] if after_content else []
+            image = json.loads(request.content)["messages"][0]["content"][1]["image_url"]["url"]
+            chunks.append(_sse(error={"message": "Invalid API key: " + image}))
+        else:
+            assert request.url.host == "llm.magua.dev"
+            chunks = [_choice(content="fallback"), _choice("stop"), USAGE]
+        chunks.append(b"data: [DONE]\n\n")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Stream(chunks))
+
+    events, records, _ = _collect(monkeypatch, "native", tmp_path, handler, stage=stage)
+    if stage == STAGE:
+        assert hosts == ["api.deepseek.com"]
+        (record,) = records
+        assert record["status"] == "failure"
+        assert record["error_classification"]["kind"] == "api_key_error"
+        if after_content:
+            assert events == [("content", "report")]
+            assert record["finish_reason"] == "stop"
+            assert record["usage"]["total_tokens"] == 14 and record["cost"]["primary_cost"] > 0
+        else:
+            assert not events and record["usage"] is None
+    else:
+        assert hosts == ["api.deepseek.com", "llm.magua.dev"]
+        assert events == [("content", "fallback")]
+        assert [record["status"] for record in records] == ["fallback", "success"]
+        assert records[0]["fallback_reason"] == "api_key_error"
 
 
 @pytest.mark.parametrize("partial", [False, True])

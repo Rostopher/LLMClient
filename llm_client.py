@@ -27,6 +27,19 @@ from .llm_error_classifier import LLMErrorClassification, classify_llm_error
 from .token_usage_tracker import TokenUsageTracker, TokenUsage, get_global_task_token_file
 
 
+_STREAM_FINISH_REASONS = {"stop", "end", "length", "tool_calls", "function_call"}
+_INVALID_STREAM_FINISH_REASON = "invalid"
+_INVALID_STREAM_FINISH_ERROR = "incomplete_stream: unsuccessful finish_reason"
+
+
+def _normalize_stream_finish_reason(reason: Any) -> Optional[str]:
+    if reason is None:
+        return None
+    if isinstance(reason, str) and reason in _STREAM_FINISH_REASONS:
+        return reason
+    return _INVALID_STREAM_FINISH_REASON
+
+
 def _stream_prompt_fields(prompt, messages):
     multipart = False
     image_count = 0
@@ -1301,8 +1314,11 @@ class LLMClient:
             async for chunk in stream:
                 if chunk.choices:
                     choice = chunk.choices[0]
-                    if finish_reason is None:
-                        finish_reason = getattr(choice, "finish_reason", None)
+                    reason = _normalize_stream_finish_reason(getattr(choice, "finish_reason", None))
+                    if reason is not None and (
+                        finish_reason is None or reason in {"length", _INVALID_STREAM_FINISH_REASON}
+                    ):
+                        finish_reason = reason
                     delta = choice.delta
                     if delta:
                         reasoning = getattr(delta, "reasoning_content", None)
@@ -1316,7 +1332,8 @@ class LLMClient:
                     usage = TokenUsageTracker.extract_usage_from_response(chunk)
 
         except Exception as e:
-            error_classification = _classify_stream_error(e, call_record)
+            if finish_reason != _INVALID_STREAM_FINISH_REASON:
+                error_classification = _classify_stream_error(e, call_record)
             fallback_profile = (
                 self._fallback_profile_for_error(error_classification)
                 if not full_content and finish_reason is None else None
@@ -1344,15 +1361,15 @@ class LLMClient:
                         yield event
                     return
 
-            error_msg = f"{error_classification.kind}: {error_classification.message}"
+            if error_classification is not None:
+                error_msg = f"{error_classification.kind}: {error_classification.message}"
 
         if finish_reason == "length":
             error_msg = "output_truncated: finish_reason=length"
-        elif error_msg is None:
-            if finish_reason is None:
-                error_msg = "incomplete_stream: missing finish_reason"
-            elif finish_reason not in {"stop", "end", "tool_calls", "function_call"}:
-                error_msg = "incomplete_stream: unsuccessful finish_reason"
+        elif finish_reason == _INVALID_STREAM_FINISH_REASON:
+            error_msg = _INVALID_STREAM_FINISH_ERROR
+        elif error_msg is None and finish_reason is None:
+            error_msg = "incomplete_stream: missing finish_reason"
 
         end_time = asyncio.get_event_loop().time()
         duration_ms = int((end_time - start_time) * 1000)
