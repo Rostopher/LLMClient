@@ -12,7 +12,7 @@ import json
 import uuid
 from datetime import datetime
 from typing import Optional, Tuple, Dict, Any, Union, List, AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # 尝试导入OpenAI库
 try:
@@ -25,6 +25,51 @@ except ImportError:
 from .llm_runtime_config import LLMRuntimeConfig, overlay_runtime_config, resolve_runtime_config, get_default_api
 from .llm_error_classifier import LLMErrorClassification, classify_llm_error
 from .token_usage_tracker import TokenUsageTracker, TokenUsage, get_global_task_token_file
+
+
+def _stream_prompt_fields(prompt, messages):
+    multipart = False
+    image_count = 0
+    for message in messages or ():
+        parts = message.get("content")
+        if isinstance(parts, list):
+            multipart = True
+            image_count += sum(
+                isinstance(part, dict) and part.get("type") == "image_url" for part in parts
+            )
+
+    last_content = messages[-1].get("content") if messages else None
+    preview = ""
+    if isinstance(last_content, str):
+        preview = last_content[:200]
+    elif isinstance(last_content, list):
+        for part in last_content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    preview += text[:200 - len(preview)]
+            if len(preview) == 200:
+                break
+
+    if not multipart:
+        preview = prompt or preview
+    fields = {"prompt": preview, "prompt_length": len(preview)}
+    if multipart:
+        fields.update(has_image=bool(image_count), image_count=image_count)
+    return fields
+
+
+def _classify_stream_error(error, call_record):
+    classification = classify_llm_error(error)
+    if call_record.get("has_image"):
+        # Provider validation errors can echo the request body, including image bytes.
+        classification = replace(
+            classification,
+            message="Provider/transport error (image request details omitted)",
+            provider_error_type=None,
+            response_body=None,
+        )
+    return classification
 
 
 @dataclass
@@ -1156,7 +1201,7 @@ class LLMClient:
         stage: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         max_tokens: Optional[int] = None,
-        messages: Optional[List[Dict[str, str]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
         record_sink: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Tuple[str, str], None]:
         """
@@ -1214,8 +1259,6 @@ class LLMClient:
             temperature if temperature is not None else self.default_temperature
         )
 
-        prompt_for_log = prompt or (messages[-1]["content"][:200] if messages else "")
-
         call_record: Dict[str, Any] = {
             "call_id": call_id,
             "timestamp_start": timestamp_start,
@@ -1225,8 +1268,7 @@ class LLMClient:
             "protocol": self.protocol,
             "model": model_name,
             "temperature": temperature_effective,
-            "prompt": prompt_for_log,
-            "prompt_length": len(prompt_for_log),
+            **_stream_prompt_fields(prompt, messages),
             "stage": stage,
             "streaming": True,
         }
@@ -1249,6 +1291,7 @@ class LLMClient:
 
         full_content = []
         usage = None
+        finish_reason = None
         error_msg = None
         error_classification: Optional[LLMErrorClassification] = None
 
@@ -1257,7 +1300,10 @@ class LLMClient:
 
             async for chunk in stream:
                 if chunk.choices:
-                    delta = chunk.choices[0].delta
+                    choice = chunk.choices[0]
+                    if finish_reason is None:
+                        finish_reason = getattr(choice, "finish_reason", None)
+                    delta = choice.delta
                     if delta:
                         reasoning = getattr(delta, "reasoning_content", None)
                         if reasoning:
@@ -1270,19 +1316,21 @@ class LLMClient:
                     usage = TokenUsageTracker.extract_usage_from_response(chunk)
 
         except Exception as e:
-            classification = classify_llm_error(e)
-            error_classification = classification
-            fallback_profile = self._fallback_profile_for_error(classification)
+            error_classification = _classify_stream_error(e, call_record)
+            fallback_profile = (
+                self._fallback_profile_for_error(error_classification)
+                if not full_content and finish_reason is None else None
+            )
             if fallback_profile:
-                self._annotate_stream_fallback_record(
-                    call_record, classification, fallback_profile, start_time
-                )
-                print(
-                    f"[{call_id}] 检测到 {classification.kind}，"
-                    f"切换 fallback profile: {fallback_profile}"
-                )
                 try:
                     fallback_client = self._build_fallback_client(fallback_profile)
+                except Exception as fallback_error:
+                    error_classification = _classify_stream_error(fallback_error, call_record)
+                else:
+                    self._annotate_stream_fallback_record(
+                        call_record, error_classification, fallback_profile, start_time
+                    )
+                    print(f"[{call_id}] {error_classification.kind}，切换 fallback profile: {fallback_profile}")
                     async for event in fallback_client._stream_events(
                         prompt=prompt,
                         model=model,
@@ -1294,16 +1342,17 @@ class LLMClient:
                         record_sink=record_sink,
                     ):
                         yield event
-                except Exception as fallback_error:
-                    fallback_classification = classify_llm_error(fallback_error)
-                    print(
-                        f"[{call_id}] fallback {fallback_profile} 失败: "
-                        f"{fallback_classification.kind}: {fallback_classification.message}"
-                    )
-                return
+                    return
 
-            error_msg = f"{classification.kind}: {classification.message}"
-            print(f"[{call_id}] {error_msg}")
+            error_msg = f"{error_classification.kind}: {error_classification.message}"
+
+        if finish_reason == "length":
+            error_msg = "output_truncated: finish_reason=length"
+        elif error_msg is None:
+            if finish_reason is None:
+                error_msg = "incomplete_stream: missing finish_reason"
+            elif finish_reason not in {"stop", "end", "tool_calls", "function_call"}:
+                error_msg = "incomplete_stream: unsuccessful finish_reason"
 
         end_time = asyncio.get_event_loop().time()
         duration_ms = int((end_time - start_time) * 1000)
@@ -1323,6 +1372,7 @@ class LLMClient:
             "response_length": len(content_str),
             "usage": usage.__dict__ if usage else None,
             "cost": cost,
+            "finish_reason": finish_reason,
             "error": error_msg,
             "error_classification": error_classification.to_dict() if error_classification else None,
             "retry_count": 0,
@@ -1335,7 +1385,9 @@ class LLMClient:
             record_sink.clear()
             record_sink.update(call_record)
 
-        if not error_msg:
+        if error_msg:
+            print(f"[{call_id}] {error_msg}")
+        else:
             print(f"[{call_id}] Streaming完成 ({duration_ms}ms, {len(content_str)} chars)")
 
     async def get_streaming_completion(
@@ -1346,7 +1398,7 @@ class LLMClient:
         stage: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         max_tokens: Optional[int] = None,
-        messages: Optional[List[Dict[str, str]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncGenerator[str, None]:
         """
         流式获取LLM完成结果
@@ -1377,7 +1429,7 @@ class LLMClient:
         stage: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         max_tokens: Optional[int] = None,
-        messages: Optional[List[Dict[str, str]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
         record_sink: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Tuple[str, str], None]:
         """
@@ -1388,6 +1440,8 @@ class LLMClient:
 
         record_sink：可选可变 dict，流结束时回填本次调用的 call_record
         （含 usage/cost），供计费落库使用；fallback 时落入实际生效调用的记录。
+        messages 支持 OpenAI 多模态 content parts。消费方应排空流并检查
+        status；收到正文片段不代表调用成功。
 
         Yields:
             (kind, text) 二元组
