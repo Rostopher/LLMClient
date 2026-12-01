@@ -9,6 +9,7 @@ import pytest
 
 from LLMClient import create_llm_client
 from LLMClient import llm_client, ppai_backend
+from LLMClient.token_usage_tracker import ModelPricingConfig, TokenUsage
 
 
 STAGE = "deep_report_generation"
@@ -213,3 +214,41 @@ def test_stream_fallback_only_before_content(backend, monkeypatch, tmp_path, par
     assert [record["status"] for record in records] == (["failure"] if partial else ["fallback", "success"])
     if partial:
         assert records[0]["error_classification"]["fallback_eligible"] is True
+    else:
+        assert "provider_attempt" not in records[0]
+
+
+def test_stream_fallback_keeps_primary_usage_for_audit_only(backend, monkeypatch, tmp_path):
+    stage = "summary_report_generation"
+    primary_usage = {
+        "prompt_tokens": 1000, "completion_tokens": 23, "total_tokens": 1023,
+        "prompt_cache_hit_tokens": 700, "prompt_cache_miss_tokens": 300,
+    }
+
+    def handler(request):
+        if request.url.host == "api.deepseek.com":
+            chunks = [
+                _choice(reasoning_content="consider"), _sse(choices=[], usage=primary_usage),
+                RuntimeError("provider queue timeout"),
+            ]
+        else:
+            assert request.url.host == "llm.magua.dev"
+            chunks = [_choice(content="fallback answer"), _choice("stop"), USAGE, b"data: [DONE]\n\n"]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Stream(chunks))
+
+    events, (primary, effective), _ = _collect(monkeypatch, backend, tmp_path, handler, stage=stage)
+    assert events == [("reasoning", "consider"), ("content", "fallback answer")]
+    assert (primary["stage"], primary["status"], primary["api_name"], primary["model"]) == (
+        stage, "fallback", "deepseek_official_flash", "deepseek-flash",
+    )
+    # Settlement reads these fields, not the audit-only provider_attempt.
+    assert primary["usage"] is None and primary["cost"] is None
+    attempt = primary["provider_attempt"]
+    assert {key: attempt["usage"][key] for key in primary_usage} == primary_usage
+    assert attempt["cost"] == ModelPricingConfig().calculate_cost(
+        TokenUsage(**primary_usage), model_name="deepseek-flash", provider="deepseek_official",
+    )
+    assert primary["call_id"] != effective["call_id"]
+    assert (effective["stage"], effective["status"], effective["provider"]) == (stage, "success", "magua")
+    assert effective["usage"]["total_tokens"] == 14 and effective["cost"]["standard_cost"] > 0
+    assert "provider_attempt" not in effective

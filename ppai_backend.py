@@ -810,7 +810,7 @@ async def stream_events(
                 error_classification = _classify_stream_error(fallback_error, call_record)
             else:
                 client._annotate_stream_fallback_record(
-                    call_record, error_classification, fallback_profile, start_time
+                    call_record, error_classification, fallback_profile, start_time, usage=usage,
                 )
                 print(f"[{call_id}] {error_classification.kind}，切换 fallback profile: {fallback_profile}")
                 async for event in fallback_client._stream_events(

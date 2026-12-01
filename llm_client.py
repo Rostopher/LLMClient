@@ -502,7 +502,19 @@ class LLMClient:
         classification: LLMErrorClassification,
         fallback_profile: str,
         start_time: float,
+        *,
+        usage: Optional[TokenUsage] = None,
     ) -> None:
+        if usage is not None and self.tracker:
+            # Audit only: settlement sums top-level usage and cost irrespective of status.
+            call_record["provider_attempt"] = {
+                "usage": usage.__dict__,
+                "cost": self.tracker.pricing_config.calculate_cost(
+                    usage=usage,
+                    model_name=call_record["model"],
+                    provider=call_record["provider"],
+                ),
+            }
         self._record_fallback_event(
             call_record,
             classification,
@@ -1345,7 +1357,7 @@ class LLMClient:
                     error_classification = _classify_stream_error(fallback_error, call_record)
                 else:
                     self._annotate_stream_fallback_record(
-                        call_record, error_classification, fallback_profile, start_time
+                        call_record, error_classification, fallback_profile, start_time, usage=usage,
                     )
                     print(f"[{call_id}] {error_classification.kind}，切换 fallback profile: {fallback_profile}")
                     async for event in fallback_client._stream_events(
