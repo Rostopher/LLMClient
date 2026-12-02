@@ -170,7 +170,7 @@ def _openai_parts_to_user_content(parts: List[Any]) -> List[Any]:
         elif part.get("type") == "image_url":
             url = (part.get("image_url") or {}).get("url") or ""
             if not url.startswith("data:") or ";base64," not in url:
-                raise ValueError(f"ppai backend 仅支持 base64 data URL 图片，got: {url[:60]!r}")
+                raise ValueError("ppai backend requires a base64 image data URL")
             mime_type = url[5:].split(";base64,", 1)[0]
             data = url.split(";base64,", 1)[1]
             content.append(pi_ai.ImageContent(data=data, mime_type=mime_type))
@@ -704,7 +704,7 @@ async def stream_events(
     stage: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
     max_tokens: Optional[int] = None,
-    messages: Optional[List[Dict[str, str]]] = None,
+    messages: Optional[List[Dict[str, Any]]] = None,
     record_sink: Optional[Dict[str, Any]] = None,
 ) -> AsyncGenerator[Tuple[str, str], None]:
     """ppai 后端的流式实现，对应 native LLMClient._stream_events。
@@ -713,7 +713,18 @@ async def stream_events(
     pp_ai 的 thinking/text 块事件按 content_index 交错，但 delta 语义与 native
     的 reasoning_content/content 一致，直接顺序透传即可。流末回填 record_sink，
     schema 与 native 完全一致。
+
+    pp-ai 0.2.1 drops in-band SSE error frames with no choices. Report callers
+    that must detect these errors explicitly select the native backend.
     """
+    from .llm_client import (
+        _INVALID_STREAM_FINISH_ERROR,
+        _INVALID_STREAM_FINISH_REASON,
+        _classify_stream_error,
+        _normalize_stream_finish_reason,
+        _stream_prompt_fields,
+    )
+
     _, openai_completions, _, _ = _pi()
 
     if client.protocol != "openai_chat":
@@ -726,16 +737,10 @@ async def stream_events(
     timestamp_start = client._get_current_timestamp()
     start_time = asyncio.get_event_loop().time()
 
-    model_name = model or client.default_model
+    model_name = client._resolve_model_name(model)
     temperature_effective = (
         temperature if temperature is not None else client.default_temperature
     )
-
-    prompt_for_log = prompt or ""
-    if not prompt_for_log and messages:
-        last_content = messages[-1].get("content")
-        if isinstance(last_content, str):
-            prompt_for_log = last_content[:200]
 
     call_record: Dict[str, Any] = {
         "call_id": call_id,
@@ -746,8 +751,7 @@ async def stream_events(
         "protocol": client.protocol,
         "model": model_name,
         "temperature": temperature_effective,
-        "prompt": prompt_for_log,
-        "prompt_length": len(prompt_for_log),
+        **_stream_prompt_fields(prompt, messages),
         "stage": stage,
         "streaming": True,
     }
@@ -758,11 +762,12 @@ async def stream_events(
 
     full_content: List[str] = []
     usage: Optional[TokenUsage] = None
+    finish_reason = None
     error_msg = None
     error_classification: Optional[LLMErrorClassification] = None
 
     try:
-        model_obj = _resolve_model(client, model_name)
+        model_obj = _resolve_model(client, model_name, vision=bool(call_record.get("has_image")))
         context = _context_from_messages(final_messages)
         options = _build_options(
             client,
@@ -771,31 +776,43 @@ async def stream_events(
         )
         event_stream = openai_completions.stream(model_obj, context, options)
         async for event in event_stream:
-            if event.type == "text_delta":
+            if event.type == "text_delta" and event.delta:
                 full_content.append(event.delta)
                 yield ("content", event.delta)
             elif event.type == "thinking_delta":
                 yield ("reasoning", event.delta)
 
         message = await event_stream.result()
-        if message.stop_reason in ("error", "aborted"):
-            _raise_for_terminal(message, model_name)
         usage = _token_usage_from_pi(message.usage)
+        finish_reason = _normalize_stream_finish_reason(getattr(message, "raw_stop_reason", None))
+        if finish_reason == _INVALID_STREAM_FINISH_REASON:
+            # pp_ai includes the unknown raw reason in its error message.
+            error_msg = _INVALID_STREAM_FINISH_ERROR
+        elif message.stop_reason in ("error", "aborted"):
+            _raise_for_terminal(message, model_name)
+        elif finish_reason is None:
+            # Older pp_ai versions may expose only the normalized stop reason.
+            stop_reason = message.stop_reason
+            finish_reason = _normalize_stream_finish_reason("tool_calls" if stop_reason == "toolUse" else stop_reason)
+            if finish_reason is None or finish_reason == _INVALID_STREAM_FINISH_REASON:
+                error_msg = _INVALID_STREAM_FINISH_ERROR
 
     except Exception as e:
-        classification = classify_llm_error(e)
-        error_classification = classification
-        fallback_profile = client._fallback_profile_for_error(classification)
+        error_classification = _classify_stream_error(e, call_record)
+        fallback_profile = (
+            client._fallback_profile_for_error(error_classification)
+            if not full_content and finish_reason is None else None
+        )
         if fallback_profile:
-            client._annotate_stream_fallback_record(
-                call_record, classification, fallback_profile, start_time
-            )
-            print(
-                f"[{call_id}] 检测到 {classification.kind}，"
-                f"切换 fallback profile: {fallback_profile}"
-            )
             try:
                 fallback_client = client._build_fallback_client(fallback_profile)
+            except Exception as fallback_error:
+                error_classification = _classify_stream_error(fallback_error, call_record)
+            else:
+                client._annotate_stream_fallback_record(
+                    call_record, error_classification, fallback_profile, start_time, usage=usage,
+                )
+                print(f"[{call_id}] {error_classification.kind}，切换 fallback profile: {fallback_profile}")
                 async for event in fallback_client._stream_events(
                     prompt=prompt,
                     model=model,
@@ -807,16 +824,12 @@ async def stream_events(
                     record_sink=record_sink,
                 ):
                     yield event
-            except Exception as fallback_error:
-                fallback_classification = classify_llm_error(fallback_error)
-                print(
-                    f"[{call_id}] fallback {fallback_profile} 失败: "
-                    f"{fallback_classification.kind}: {fallback_classification.message}"
-                )
-            return
+                return
 
-        error_msg = f"{classification.kind}: {classification.message}"
-        print(f"[{call_id}] {error_msg}")
+        error_msg = f"{error_classification.kind}: {error_classification.message}"
+
+    if finish_reason == "length":
+        error_msg = "output_truncated: finish_reason=length"
 
     end_time = asyncio.get_event_loop().time()
     duration_ms = int((end_time - start_time) * 1000)
@@ -836,6 +849,7 @@ async def stream_events(
         "response_length": len(content_str),
         "usage": usage.__dict__ if usage else None,
         "cost": cost,
+        "finish_reason": finish_reason,
         "error": error_msg,
         "error_classification": error_classification.to_dict() if error_classification else None,
         "retry_count": 0,
@@ -848,7 +862,9 @@ async def stream_events(
         record_sink.clear()
         record_sink.update(call_record)
 
-    if not error_msg:
+    if error_msg:
+        print(f"[{call_id}] {error_msg}")
+    else:
         print(f"[{call_id}] Streaming完成 ({duration_ms}ms, {len(content_str)} chars)")
 
 

@@ -44,13 +44,14 @@ class _FakeDelta:
 
 
 class _FakeChoice:
-    def __init__(self, delta):
+    def __init__(self, delta, finish_reason):
         self.delta = delta
+        self.finish_reason = finish_reason
 
 
 class _FakeChunk:
-    def __init__(self, delta=None):
-        self.choices = [_FakeChoice(delta)] if delta is not None else []
+    def __init__(self, delta=None, finish_reason=None):
+        self.choices = [_FakeChoice(delta, finish_reason)] if delta or finish_reason else []
 
 
 class _FakeStream:
@@ -104,6 +105,7 @@ _CHUNKS = [
     _FakeChunk(_FakeDelta(reasoning="再想")),
     _FakeChunk(_FakeDelta(content="你")),
     _FakeChunk(_FakeDelta(content="好")),
+    _FakeChunk(finish_reason="stop"),
     _FakeChunk(),  # 空 choices 的收尾 chunk
 ]
 
@@ -140,7 +142,7 @@ def test_get_streaming_completion_keeps_legacy_contract():
 
 
 def test_no_reasoning_model_still_works():
-    chunks = [_FakeChunk(_FakeDelta(content="a")), _FakeChunk(_FakeDelta(content="b"))]
+    chunks = [_FakeChunk(_FakeDelta(content="a")), _FakeChunk(_FakeDelta(content="b"), "stop")]
 
     async def _run():
         return [ev async for ev in _make_client(chunks).stream_with_reasoning(prompt="hi")]

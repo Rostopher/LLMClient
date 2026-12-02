@@ -481,15 +481,15 @@ def test_force_stream_aggregates_stream_for_get_completion():
     client.model_aliases = {"deepseek-v4-flash": "deepseek-v4.1-flash"}
     chunks = [
         SimpleNamespace(
-            choices=[SimpleNamespace(delta=SimpleNamespace(role="assistant", content=None))],
+            choices=[SimpleNamespace(delta=SimpleNamespace(role="assistant", content=None), finish_reason=None)],
             usage=None,
         ),
         SimpleNamespace(
-            choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="想", content="你好"))],
+            choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="想", content="你好"), finish_reason=None)],
             usage=None,
         ),
         SimpleNamespace(
-            choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="，世界"))],
+            choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="，世界"), finish_reason="stop")],
             usage=None,
         ),
         SimpleNamespace(choices=[], usage=None),
