@@ -185,10 +185,13 @@ def resolve_runtime_config(
 
     env_prefix = str(profile.get("env_prefix") or resolved_name).upper().replace("-", "_")
     configured_key_env = api_key_env or profile.get("api_key_env")
+    key_envs = [configured_key_env]
+    if resolved_name != "magua_swe2_pretranslate":
+        key_envs.append(f"{env_prefix}_API_KEY")
 
     resolved_api_key = (
         api_key
-        or _env_first([configured_key_env, f"{env_prefix}_API_KEY"])
+        or _env_first(key_envs)
         or profile.get("api_key")
     )
 
