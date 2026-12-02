@@ -259,6 +259,72 @@ def test_translation_stage_redirects_when_magua_key_is_missing(translation_trans
     assert body["thinking"] == {"type": "enabled"}
 
 
+def test_pretranslation_stage_uses_only_magua_swe2(translation_transport, tmp_path):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return _translation_response()
+
+    translation_transport(handler)
+    log_file = tmp_path / "token_usage.jsonl"
+    unrelated_log = tmp_path / "other_task_token_usage.jsonl"
+    metadata = {"task_id": "paper-task", "user_id": "paper-owner", "pretranslate": True}
+    llm_package.set_global_task_token_file(str(unrelated_log))
+    llm_package.set_global_task_context(task_id="other-task", user_id="other-owner")
+    try:
+        client = llm_package.create_llm_client(stage="translation_pretranslate", log_file=str(log_file))
+        response = asyncio.run(client.get_completion(
+            "Translate this paragraph.", stage="translation_pretranslate", metadata=metadata,
+        ))
+    finally:
+        llm_package.clear_global_task_token_file()
+        llm_package.clear_global_task_context()
+
+    assert client.api_name == "magua_swe2_pretranslate"
+    assert not client.fallback_on_failure
+    assert response.success and not response.fallback_used
+    request, = requests
+    assert request.url.host == "llm.magua.dev"
+    assert json.loads(request.content)["model"] == "devin/swe-2"
+    assert not unrelated_log.exists()
+    record = json.loads(log_file.read_text(encoding="utf-8"))
+    assert record["stage"] == "translation_pretranslate"
+    assert record["metadata"] == metadata
+
+
+def test_pretranslation_without_magua_key_fails_closed(translation_transport, monkeypatch):
+    def handler(request):
+        pytest.fail(f"Unexpected LLM request to {request.url.host}")
+
+    translation_transport(handler)
+    monkeypatch.delenv("MAGUA_SWE2_API_KEY")
+    monkeypatch.setenv("MAGUA_SWE2_PRETRANSLATE_API_KEY", "unused-profile-key")
+    with pytest.raises(ValueError, match="MAGUA_SWE2_API_KEY"):
+        llm_package.create_llm_client(stage="translation_pretranslate", enable_tracking=False)
+
+
+@pytest.mark.parametrize("failure", [429, 500, "timeout"])
+def test_pretranslation_failures_retry_magua_without_fallback(translation_transport, monkeypatch, failure):
+    hosts = []
+    monkeypatch.setenv("MAGUA_SWE2_BASE_URL", "https://paragraph-gateway.example.test/v1")
+    monkeypatch.setenv("MAGUA_SWE2_MAX_RETRIES", "5")
+
+    def handler(request):
+        hosts.append(request.url.host)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Read timed out", request=request)
+        return httpx.Response(failure, json={"error": {"message": "upstream failure"}})
+
+    translation_transport(handler)
+    client = llm_package.create_llm_client(
+        stage="translation_pretranslate", enable_tracking=False, retry_base_delay=0,
+    )
+    response = asyncio.run(client.get_completion("Translate this paragraph."))
+    assert not response.success and not response.fallback_used
+    assert hosts == ["llm.magua.dev", "llm.magua.dev"]
+
+
 @pytest.mark.parametrize(
     "failure, reason, primary_attempts",
     [

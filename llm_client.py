@@ -178,8 +178,12 @@ class LLMClient:
             raise ValueError(f"缺少API密钥，请为 profile {self.api_name} 配置 api_key")
         
         # 初始化异步客户端
-        # 启用故障备援时，由本层统一决定重试和切换时机。
-        sdk_options = {"max_retries": 0} if self.fallback_on_failure else {}
+        # 备援和后台预译都由本层控制重试预算，避免叠加 SDK 的重试。
+        sdk_options = (
+            {"max_retries": 0}
+            if self.fallback_on_failure or self.api_name == "magua_swe2_pretranslate"
+            else {}
+        )
         if self.runtime_config.timeout is not None:
             sdk_options["timeout"] = self.runtime_config.timeout
         self.client = AsyncOpenAI(
