@@ -209,11 +209,10 @@ def _translation_response():
 
 
 def test_translation_stage_profiles():
-    ondemand = llm_package.get_api_for_stage("translation_ondemand")
-    assert ondemand == "magua_swe2_ondemand"
-    assert llm_package.list_runtime_profiles()[ondemand]["fallback_on_failure"] is False
+    assert llm_package.get_api_for_stage("translation_ondemand") == "magua_swe2_pretranslate"
     assert llm_package.get_api_for_stage("translation") == "magua_swe2"
     assert llm_package.get_api_for_stage("translation_pretranslate") == "magua_swe2_pretranslate"
+    assert llm_package.list_runtime_profiles()["magua_swe2_pretranslate"]["fallback_on_failure"] is False
 
 
 def test_translation_stage_uses_magua_swe2(translation_transport):

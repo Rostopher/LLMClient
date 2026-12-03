@@ -238,20 +238,6 @@ apis:
     max_retries: 1
     retry_base_delay: 1
 
-  magua_swe2_ondemand:
-    provider: magua
-    family: swe
-    protocol: openai_chat
-    base_url: https://llm.magua.dev/v1
-    api_key_env: MAGUA_SWE2_API_KEY
-    default_model: devin/swe-2
-    reasoning_effort: low
-    fallback_on_failure: false
-    timeout: 30
-    temperature: 0.3
-    max_retries: 1
-    retry_base_delay: 1
-
   # 本地 AntiGravity 网关（OpenAI 兼容），2026-09-16 接入；模型列表含
   # gemini-3.8-flash-high / gemini-3.7-flash-high 等 high/low/medium/tiered 变体。
   antigravity_gemini_38_flash_high:
@@ -304,7 +290,7 @@ stage_routing:
     api: magua_swe2_pretranslate
     temperature: 0.3
   translation_ondemand:
-    api: magua_swe2_ondemand
+    api: magua_swe2_pretranslate
     temperature: 0.3
   translation_glossary:
     api: deepseek_official_flash
