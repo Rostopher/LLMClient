@@ -31,6 +31,7 @@ pi_ai/pi_agent 均为函数内延迟导入，native 使用者零新依赖。
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional
 
 from . import ppai_backend
@@ -60,6 +61,7 @@ def create_agent_stream_fn(
     metadata: Optional[Dict[str, Any]] = None,
     record_sink: Optional[Dict[str, Any]] = None,
     call_records_sink: Optional[List[Dict[str, Any]]] = None,
+    call_limiter_factory: Optional[Callable[[], Any]] = None,
     fallback_api: Optional[str] = None,
     **client_kwargs,
 ) -> Callable[..., Any]:
@@ -79,6 +81,8 @@ def create_agent_stream_fn(
             ``stream_with_reasoning`` 的 record_sink 语义）。
         call_records_sink: 可选 list，每次 attempt（含 fallback 前的失败 attempt）
             的 call_record 依次 append，供按回合归集结算。
+        call_limiter_factory: 可选的异步上下文管理器工厂。每次真实上游
+            流式请求期间占用一个调用槽，适合把多个 agent 会话纳入同一账号预算。
         fallback_api: stage 无路由时的兜底 profile（对齐 ``LLMClient.from_stage``）。
         **client_kwargs: 透传 ``LLMClient`` 构造（如 ``log_file``、``max_retries``、
             ``api_key``）；``backend`` 缺省固定为 ``"ppai"``。
@@ -129,6 +133,7 @@ def create_agent_stream_fn(
                 record_sink=record_sink,
                 call_records=call_records,
                 call_records_sink=call_records_sink,
+                call_limiter_factory=call_limiter_factory,
             ))
         except Exception as exc:
             fallback_model = model if model is not None else stream_fn.model
@@ -209,6 +214,7 @@ async def _pump(
     record_sink: Optional[Dict[str, Any]],
     call_records: List[Dict[str, Any]],
     call_records_sink: Optional[List[Dict[str, Any]]],
+    call_limiter_factory: Optional[Callable[[], Any]],
 ) -> None:
     """泵协程：把 pi_ai 上游事件 tee 进 out，流末收割 usage 建 call_record。
 
@@ -273,26 +279,28 @@ async def _pump(
             terminal_event = None
             message = None
             classification: Optional[LLMErrorClassification] = None
-            try:
-                upstream = openai_completions.stream(model_obj, context, pi_options)
-                async for event in upstream:
-                    if event.type in ("done", "error"):
-                        # 扣住终止事件：先据此决定是否透明 fallback，再决定是否透传
-                        terminal_event = event
-                        continue
-                    if event.type == "start":
-                        if pushed_start:
-                            # fallback 重流的第二个 start 不透传，避免调用方重复 append partial
+            limiter = call_limiter_factory() if call_limiter_factory else nullcontext()
+            async with limiter:
+                try:
+                    upstream = openai_completions.stream(model_obj, context, pi_options)
+                    async for event in upstream:
+                        if event.type in ("done", "error"):
+                            # 扣住终止事件：先据此决定是否透明 fallback，再决定是否透传
+                            terminal_event = event
                             continue
-                        pushed_start = True
-                    if event.type == "text_delta":
-                        text_parts.append(event.delta)
-                    out.push(event)
-                message = await upstream.result()
-            except Exception as exc:
-                classification = classify_llm_error(exc)
-                message = _error_message_from_exception(pi_ai, model_obj, exc, classification)
-                terminal_event = pi_ai.ErrorEvent(reason="error", error=message)
+                        if event.type == "start":
+                            if pushed_start:
+                                # fallback 重流的第二个 start 不透传，避免调用方重复 append partial
+                                continue
+                            pushed_start = True
+                        if event.type == "text_delta":
+                            text_parts.append(event.delta)
+                        out.push(event)
+                    message = await upstream.result()
+                except Exception as exc:
+                    classification = classify_llm_error(exc)
+                    message = _error_message_from_exception(pi_ai, model_obj, exc, classification)
+                    terminal_event = pi_ai.ErrorEvent(reason="error", error=message)
 
             if message.stop_reason not in ("error", "aborted"):
                 if terminal_event is not None:
