@@ -297,6 +297,9 @@ def test_free_translation_uses_only_colab_qwen(translation_transport, tmp_path, 
     assert record["stage"] == stage
     assert record["model"] == body["model"]
     assert record["metadata"] == metadata
+    assert record["usage"]["total_tokens"] == 120
+    assert record["cost"]["input_cost"] == record["cost"]["output_cost"] == 0
+    assert record["cost"]["standard_cost"] == record["cost"]["primary_cost"] == 0
 
 
 def test_pretranslation_without_magua_key_fails_closed(translation_transport, monkeypatch):
