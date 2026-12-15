@@ -122,6 +122,7 @@ class LLMClient:
         "deepseek_official_flash": "magua_deepseek_flash",
         "deepseek_official_flash_vision": "magua_deepseek_flash",
         "magua_swe2": "deepseek_official_flash_low",
+        "magua_colab_with_fallback": "deepseek_official_flash_low",
     }
     
     def __init__(
@@ -239,7 +240,7 @@ class LLMClient:
         # 备援和后台预译都由本层控制重试预算，避免叠加 SDK 的重试。
         sdk_options = (
             {"max_retries": 0}
-            if self.fallback_on_failure or self.api_name == "magua_swe2_pretranslate"
+            if self.fallback_on_failure or self.api_name in {"magua_swe2_pretranslate", "magua_colab"}
             else {}
         )
         if self.runtime_config.timeout is not None:
