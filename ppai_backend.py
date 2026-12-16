@@ -312,7 +312,7 @@ async def get_completion(
     timestamp_start = client._get_current_timestamp()
     start_time = asyncio.get_event_loop().time()
 
-    model_name = model or client.default_model
+    model_name = client._resolve_model_name(model)
     temperature_effective = (
         temperature if temperature is not None else client.default_temperature
     )
@@ -407,17 +407,17 @@ async def get_completion(
                 duration_ms=duration_ms,
             )
 
-        except ValueError as e:
-            if "Empty response from LLM" in str(e):
-                last_error = f"空响应: {str(e)}"
-                print(f"[{call_id}] ⚠️ 收到空响应，重试中...")
-            else:
-                last_error = f"值错误: {str(e)}"
-                print(f"[{call_id}] ❌ 值错误: {e}")
-                break
-
         except Exception as e:
-            classification = classify_llm_error(e)
+            if isinstance(e, ValueError):
+                if "Empty response from LLM" not in str(e):
+                    last_error = f"值错误: {e}"
+                    print(f"[{call_id}] ❌ 值错误: {e}")
+                    break
+                classification = LLMErrorClassification(
+                    kind="empty_response", message=str(e), retryable=True,
+                )
+            else:
+                classification = classify_llm_error(e)
             last_classification = classification
             last_error = f"{classification.kind}: {classification.message}"
 
