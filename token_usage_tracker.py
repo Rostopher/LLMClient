@@ -215,6 +215,11 @@ class ModelPricingConfig:
         # OpenCode Go 暂不使用供应商专属价格，复用上面的 DeepSeek 官方模型价格。
         # 保留历史配置作为注释，避免误把旧费率当成当前计费口径。
         self.provider_model_configs = {
+            ("magua", "qwen4-35b-a3b-custom-abliterated-balanced"): ModelPricing(
+                model_name="qwen4-35b-a3b-custom-abliterated-balanced",
+                input_price_per_million=0.0,
+                output_price_per_million=0.0,
+            ),
             # ("opencode_go", "deepseek-v4-pro"): ModelPricing(
             #     model_name="deepseek-v4-pro",
             #     input_price_per_million=0.435,

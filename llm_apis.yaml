@@ -138,6 +138,7 @@ apis:
     default_model: deepseek-flash
     model_aliases:
       "devin/swe-2": deepseek-flash
+      "qwen4-35b-a3b-custom-abliterated-balanced": deepseek-flash
     temperature: 0.3
     max_retries: 5
     retry_base_delay: 1
@@ -238,6 +239,28 @@ apis:
     max_retries: 1
     retry_base_delay: 1
 
+  # 免费预译、单段和按页翻译共用同一配置，失败时只重试当前网关。
+  magua_colab: &magua_colab
+    provider: magua
+    family: qwen
+    protocol: openai_chat
+    base_url: https://colab.magua.dev/v1
+    api_key_env: MAGUA_COLAB_API_KEY
+    default_model: qwen4-35b-a3b-custom-abliterated-balanced
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+    fallback_on_failure: false
+    timeout: 30
+    temperature: 0.3
+    max_retries: 1
+    retry_base_delay: 1
+
+  # 旧 translation 阶段保留原有的 DeepSeek 备援策略。
+  magua_colab_with_fallback:
+    <<: *magua_colab
+    fallback_on_failure: true
+
   # 本地 AntiGravity 网关（OpenAI 兼容），2026-09-16 接入；模型列表含
   # gemini-3.8-flash-high / gemini-3.7-flash-high 等 high/low/medium/tiered 变体。
   antigravity_gemini_38_flash_high:
@@ -253,7 +276,7 @@ apis:
 
 # Stage → API/Model/Temperature 路由映射
 # 论文处理和词表生成使用 DeepSeek 官方直连，返回 prompt_cache_hit_tokens。
-# 段译使用 magua SWE-2，备援使用 DeepSeek Flash。
+# 翻译使用 Magua Colab 的 Qwen，词表单独路由。
 stage_routing:
   metadata_extraction:
     api: deepseek_official_flash
@@ -284,11 +307,12 @@ stage_routing:
     model: deepseek-flash
     temperature: 0.7
   translation:
-    api: magua_swe2
+    api: magua_colab_with_fallback
     temperature: 0.3
   translation_pretranslate:
-    api: magua_swe2_pretranslate
-    temperature: 0.3
+    api: magua_colab
+  translation_ondemand:
+    api: magua_colab
   translation_glossary:
     api: deepseek_official_flash
     model: deepseek-flash
