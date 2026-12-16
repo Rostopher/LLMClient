@@ -122,6 +122,7 @@ class LLMClient:
         "deepseek_official_flash": "magua_deepseek_flash",
         "deepseek_official_flash_vision": "magua_deepseek_flash",
         "magua_swe2": "deepseek_official_flash_low",
+        "magua_colab": "deepseek_translation_fallback",
         "magua_colab_with_fallback": "deepseek_official_flash_low",
     }
     
@@ -240,7 +241,7 @@ class LLMClient:
         # 备援和后台预译都由本层控制重试预算，避免叠加 SDK 的重试。
         sdk_options = (
             {"max_retries": 0}
-            if self.fallback_on_failure or self.api_name in {"magua_swe2_pretranslate", "magua_colab"}
+            if self.fallback_on_failure or self.api_name in {"magua_swe2_pretranslate", "deepseek_translation_fallback"}
             else {}
         )
         if self.runtime_config.timeout is not None:
@@ -1004,11 +1005,13 @@ class LLMClient:
                     )
                     response = await self.client.chat.completions.create(**create_kwargs)
 
-                    # 提取响应内容
-                    if hasattr(response, 'choices') and response.choices:
-                        content = response.choices[0].message.content or ""
-                    else:
+                    # 兼容网关可能返回 HTTP 200 但缺少 message，按异常响应切换供应商。
+                    choices = getattr(response, "choices", None)
+                    message = getattr(choices[0], "message", None) if choices else None
+                    content = getattr(message, "content", None)
+                    if message is None or (content is not None and not isinstance(content, str)):
                         raise ValueError("API返回了意外的响应格式")
+                    content = content or ""
                 
                 # 检测空响应
                 if not content.strip():

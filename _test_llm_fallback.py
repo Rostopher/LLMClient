@@ -235,7 +235,8 @@ def test_translation_stage_uses_colab_qwen(translation_transport):
     assert llm_package.get_route_for_stage("translation_glossary")["api_name"] == "deepseek_official_flash"
 
 
-def test_translation_stage_redirects_when_magua_key_is_missing(translation_transport, monkeypatch):
+@pytest.mark.parametrize("stage", ["translation", "translation_pretranslate", "translation_ondemand"])
+def test_translation_stage_redirects_when_magua_key_is_missing(translation_transport, monkeypatch, stage):
     requests = []
 
     def handler(request):
@@ -244,16 +245,17 @@ def test_translation_stage_redirects_when_magua_key_is_missing(translation_trans
 
     translation_transport(handler)
     monkeypatch.delenv("MAGUA_COLAB_API_KEY")
-    client = llm_package.create_llm_client(stage="translation", enable_tracking=False)
+    client = llm_package.create_llm_client(stage=stage, enable_tracking=False)
     response = asyncio.run(client.get_completion("Translate this paragraph."))
 
-    assert client.api_name == "deepseek_official_flash_low"
     assert client.default_model == "deepseek-flash"
     assert client.extra_body == {"thinking": {"type": "enabled"}}
     assert not client.fallback_on_failure
     assert response.success and response.content == "译文"
     request, = requests
     assert request.url.host == "api.deepseek.com"
+    if stage != "translation":
+        assert request.extensions["timeout"]["read"] == 30
     body = json.loads(request.content)
     assert body["model"] == "deepseek-flash"
     assert body["reasoning_effort"] == "low"
@@ -261,7 +263,7 @@ def test_translation_stage_redirects_when_magua_key_is_missing(translation_trans
 
 
 @pytest.mark.parametrize("stage", ["translation_pretranslate", "translation_ondemand"])
-def test_free_translation_uses_only_colab_qwen(translation_transport, tmp_path, stage):
+def test_free_translation_uses_colab_qwen_first(translation_transport, tmp_path, stage):
     requests = []
 
     def handler(request):
@@ -284,7 +286,7 @@ def test_free_translation_uses_only_colab_qwen(translation_transport, tmp_path, 
         llm_package.clear_global_task_context()
 
     assert client.api_name == "magua_colab"
-    assert not client.fallback_on_failure
+    assert client.fallback_on_failure
     assert response.success and not response.fallback_used
     request, = requests
     assert str(request.url) == "https://colab.magua.dev/v1/chat/completions"
@@ -302,48 +304,38 @@ def test_free_translation_uses_only_colab_qwen(translation_transport, tmp_path, 
     assert record["cost"]["standard_cost"] == record["cost"]["primary_cost"] == 0
 
 
-def test_pretranslation_without_magua_key_fails_closed(translation_transport, monkeypatch):
-    def handler(request):
-        pytest.fail(f"Unexpected LLM request to {request.url.host}")
-
-    translation_transport(handler)
-    monkeypatch.delenv("MAGUA_COLAB_API_KEY")
-    with pytest.raises(ValueError, match="MAGUA_COLAB_API_KEY"):
-        llm_package.create_llm_client(stage="translation_pretranslate", enable_tracking=False)
-
-
-@pytest.mark.parametrize("failure", [429, 500, "timeout"])
-def test_pretranslation_failures_retry_magua_without_fallback(translation_transport, monkeypatch, failure):
+@pytest.mark.parametrize("secondary_error", [401, 503])
+def test_translation_stops_after_failed_backup(translation_transport, secondary_error):
     hosts = []
-    monkeypatch.setenv("MAGUA_SWE2_BASE_URL", "https://paragraph-gateway.example.test/v1")
-    monkeypatch.setenv("MAGUA_SWE2_MAX_RETRIES", "5")
 
     def handler(request):
         hosts.append(request.url.host)
-        if failure == "timeout":
-            raise httpx.ReadTimeout("Read timed out", request=request)
-        return httpx.Response(failure, json={"error": {"message": "upstream failure"}})
+        status = 401 if request.url.host == "colab.magua.dev" else secondary_error
+        return httpx.Response(status, json={"error": {"message": "unavailable"}})
 
     translation_transport(handler)
-    client = llm_package.create_llm_client(
-        stage="translation_pretranslate", enable_tracking=False, retry_base_delay=0,
-    )
+    client = llm_package.create_llm_client(stage="translation_ondemand", enable_tracking=False)
     response = asyncio.run(client.get_completion("Translate this paragraph."))
-    assert not response.success and not response.fallback_used
-    assert hosts == ["colab.magua.dev", "colab.magua.dev"]
+    assert not response.success and response.fallback_used
+    assert hosts == ["colab.magua.dev", "api.deepseek.com"]
 
 
+@pytest.mark.parametrize("stage", ["translation", "translation_pretranslate", "translation_ondemand"])
 @pytest.mark.parametrize(
     "failure, reason, primary_attempts",
     [
         (500, "server_error", 2),
         (502, "server_error", 2),
+        (503, "server_error", 2),
         (504, "server_error", 2),
         (429, "rate_limited", 2),
         (408, "transient_api_error", 2),
         (409, "transient_api_error", 2),
         ("timeout", "timeout", 2),
         ("connection", "connection_error", 2),
+        ("empty", "empty_response", 2),
+        ("malformed", "unexpected_response", 1),
+        ("missing_message", "unexpected_response", 1),
         (401, "api_key_error", 1),
         (403, "permission_denied", 1),
         (404, "not_found", 1),
@@ -352,13 +344,20 @@ def test_pretranslation_failures_retry_magua_without_fallback(translation_transp
         (422, None, 1),
     ],
 )
-def test_translation_magua_failure_policy(translation_transport, tmp_path, failure, reason, primary_attempts):
+def test_translation_magua_failure_policy(translation_transport, tmp_path, stage, failure, reason, primary_attempts):
     requests = []
 
     def handler(request):
         requests.append((request.url.host, json.loads(request.content)))
         if request.url.host == "api.deepseek.com":
+            assert request.headers["authorization"] == "Bearer deepseek-test-key"
             return _translation_response()
+        if failure == "empty":
+            return httpx.Response(200, json={"choices": [{"message": {"content": " "}}]})
+        if failure == "malformed":
+            return httpx.Response(200, json={"choices": []})
+        if failure == "missing_message":
+            return httpx.Response(200, json={"choices": [{}]})
         if failure == "timeout":
             raise httpx.ReadTimeout("Read timed out", request=request)
         if failure == "connection":
@@ -369,9 +368,13 @@ def test_translation_magua_failure_policy(translation_transport, tmp_path, failu
     translation_transport(handler)
     log_file = tmp_path / "token_usage.jsonl"
     client = llm_package.create_llm_client(
-        stage="translation", log_file=str(log_file), retry_base_delay=0,
+        stage=stage, log_file=str(log_file), retry_base_delay=0,
     )
-    response = asyncio.run(client.get_completion("Translate this paragraph.", model=client.default_model))
+    metadata = {"paragraph_index": 2, "translation_run_id": "page_0_test"}
+    response = asyncio.run(client.get_completion(
+        "Translate this paragraph.", model=client.default_model, system_prompt="Translate into Chinese.",
+        stage=stage, metadata=metadata,
+    ))
 
     expected_hosts = ["colab.magua.dev"] * primary_attempts
     if reason:
@@ -381,15 +384,21 @@ def test_translation_magua_failure_policy(translation_transport, tmp_path, failu
     assert response.fallback_used is bool(reason)
     if reason:
         assert response.content == "译文"
-        assert response.fallback_from == "magua_colab_with_fallback"
+        assert response.fallback_from == client.api_name
         assert response.fallback_reason == reason
         _, body = requests[-1]
         assert body["model"] == "deepseek-flash"
         assert body["reasoning_effort"] == "low"
         assert body["thinking"] == {"type": "enabled"}
+        assert "chat_template_kwargs" not in body
+        assert body["messages"] == requests[0][1]["messages"]
         records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        event, = [record for record in records if record["status"] == "fallback"]
+        assert event["fallback_reason"] == reason
+        assert all(record["stage"] == stage and record["metadata"] == metadata for record in records)
         call_record, = [record for record in records if record["status"] == "success"]
-        assert call_record["api_name"] == "deepseek_official_flash_low"
+        assert call_record["api_name"] == event["fallback_to"]
+        assert call_record["provider"] == "deepseek_official"
         assert call_record["model"] == "deepseek-flash"
         assert call_record["usage"]["total_tokens"] == 120
         assert call_record["cost"]["currency"] == "CNY"
