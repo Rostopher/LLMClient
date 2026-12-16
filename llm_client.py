@@ -212,6 +212,8 @@ class LLMClient:
             )
 
         self.runtime_config = runtime_config
+        self._config_file = config_file
+        self._env_file = env_file
         self.api_name = runtime_config.api_name
         self.config = runtime_config.to_legacy_dict()
         
@@ -342,7 +344,8 @@ class LLMClient:
         if not getattr(self, "fallback_on_failure", False):
             return fallback_profile if classification.fallback_eligible else None
 
-        if classification.status_code in {400, 422}:
+        # Some compatible gateways report a provider overload as a 400/422.
+        if classification.status_code in {400, 422} and classification.kind != "provider_queue_timeout":
             return None
         if classification.retryable:
             return fallback_profile if retries >= self.max_retries else None
@@ -367,6 +370,8 @@ class LLMClient:
             }
         return LLMClient.from_profile(
             profile_name,
+            config_file=self._config_file,
+            env_file=self._env_file,
             log_file=self._fallback_log_file(),
             enable_tracking=self.enable_tracking,
             backend=self.backend,
@@ -1007,7 +1012,9 @@ class LLMClient:
 
                     # 兼容网关可能返回 HTTP 200 但缺少 message，按异常响应切换供应商。
                     choices = getattr(response, "choices", None)
-                    message = getattr(choices[0], "message", None) if choices else None
+                    if not isinstance(choices, (list, tuple)) or not choices:
+                        raise ValueError("API返回了意外的响应格式")
+                    message = getattr(choices[0], "message", None)
                     content = getattr(message, "content", None)
                     if message is None or (content is not None and not isinstance(content, str)):
                         raise ValueError("API返回了意外的响应格式")

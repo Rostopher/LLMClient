@@ -336,6 +336,9 @@ def test_translation_stops_after_failed_backup(translation_transport, secondary_
         ("empty", "empty_response", 2),
         ("malformed", "unexpected_response", 1),
         ("missing_message", "unexpected_response", 1),
+        ("choices_object", "unexpected_response", 1),
+        ("choices_number", "unexpected_response", 1),
+        ("overloaded_400", "provider_queue_timeout", 2),
         (401, "api_key_error", 1),
         (403, "permission_denied", 1),
         (404, "not_found", 1),
@@ -358,6 +361,10 @@ def test_translation_magua_failure_policy(translation_transport, tmp_path, stage
             return httpx.Response(200, json={"choices": []})
         if failure == "missing_message":
             return httpx.Response(200, json={"choices": [{}]})
+        if failure in {"choices_object", "choices_number"}:
+            return httpx.Response(200, json={"choices": {"error": True} if failure == "choices_object" else 1})
+        if failure == "overloaded_400":
+            return httpx.Response(400, json={"error": {"message": "model is overloaded"}})
         if failure == "timeout":
             raise httpx.ReadTimeout("Read timed out", request=request)
         if failure == "connection":
@@ -403,6 +410,24 @@ def test_translation_magua_failure_policy(translation_transport, tmp_path, stage
         assert call_record["usage"]["total_tokens"] == 120
         assert call_record["cost"]["currency"] == "CNY"
         assert call_record["cost"]["primary_cost"] > 0
+
+
+def test_ppai_translation_empty_content_uses_deepseek(translation_transport, monkeypatch):
+    from LLMClient import ppai_backend
+
+    attempts = []
+
+    async def complete(client, *, model_name, **kwargs):
+        attempts.append(model_name)
+        return ("译文" if client.provider == "deepseek_official" else ""), None
+
+    monkeypatch.setattr(ppai_backend, "_complete_once", complete)
+    client = llm_package.create_llm_client(
+        stage="translation_ondemand", backend="ppai", retry_base_delay=0, enable_tracking=False,
+    )
+    response = asyncio.run(client.get_completion("Test", model=client.default_model))
+    assert response.success and response.fallback_used and response.content == "译文"
+    assert attempts == [client.default_model, client.default_model, "deepseek-flash"]
 
 
 def _magua_fallback_spy(content="magua answer"):
