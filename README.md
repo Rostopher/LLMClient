@@ -359,10 +359,22 @@ opencode_go_deepseek_pro   → deepseek_official_chat
 opencode_go_deepseek_flash → deepseek_official_flash
 ```
 
-连接错误可以识别（普通/视觉调用按 retryable 重试，流式调用记录后结束），但不会因网络抖动切换供应商；普通限流、
-区域/权限限制和服务端错误也不会触发供应商切换。`LLMResponse`
+普通和视觉调用按 `retryable` 重试。`stream_with_reasoning` 遇到连接错误时记录后结束。
+默认策略下，网络抖动、普通限流、区域限制和普通 5xx 不会触发供应商切换。`LLMResponse`
 及 JSONL 调用日志会记录 `error_classification`、`fallback_used`、
 `fallback_from` 和 `fallback_reason`，错误正文会脱敏 API key/Bearer token。
+
+**Agent 流式调用**（`create_agent_stream_fn`）在当前请求尚未发出正文、思考或工具事件时，
+遇到 502 等可重试错误会用同一上下文重发该请求，已完成的工具不会重新执行。
+按 `retry_base_delay` 指数退避，遵守上游指定的等待时间（超过 60 秒则直接返回错误），
+停止生成可打断等待。主备供应商最多切换一次，共用 `max_retries` 次重试机会，
+设为 0 可关闭重试。每次请求单独记录，失败尝试不填计费用量，只有最后一次失败才向 Agent 报错。
+
+在安装了 `pi_ai` 和 `pi_agent` 的环境中运行离线回归：
+
+```sh
+python -m pytest test_agent_stream_retry.py -q
+```
 
 ### 在业务脚本中一行接入
 
