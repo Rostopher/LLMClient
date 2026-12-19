@@ -29,6 +29,7 @@ pi_ai/pi_agent 均为函数内延迟导入，native 使用者零新依赖。
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from . import ppai_backend
@@ -58,6 +59,7 @@ def create_agent_stream_fn(
     metadata: Optional[Dict[str, Any]] = None,
     record_sink: Optional[Dict[str, Any]] = None,
     call_records_sink: Optional[List[Dict[str, Any]]] = None,
+    on_retry: Optional[Callable[[dict], None]] = None,
     fallback_api: Optional[str] = None,
     **client_kwargs,
 ) -> Callable[..., Any]:
@@ -77,11 +79,13 @@ def create_agent_stream_fn(
             ``stream_with_reasoning`` 的 record_sink 语义）。
         call_records_sink: 可选 list，每次 attempt（含 fallback 前的失败 attempt）
             的 call_record 依次 append，供按回合归集结算。
+        on_retry: 可选同步回调，报告 waiting / connecting / cleared / exhausted。
+            只传重试进度，不向模型事件流或聊天历史插入提示。
         fallback_api: stage 无路由时的兜底 profile（对齐 ``LLMClient.from_stage``）。
         **client_kwargs: 透传 ``LLMClient`` 构造（如 ``log_file``、``max_retries``、
             ``api_key``）；``backend`` 缺省固定为 ``"ppai"``。
 
-    返回的 callable 上挂有三个属性：``client``（LLMClient 实例）、``model``
+    返回的 callable 上挂有 ``on_retry``（可在调用前设置）、``client``（LLMClient 实例）、``model``
     （按当前 profile resolve 出的 pi_ai Model，可直接放进 Agent initial_state）、
     ``call_records``（本工厂产生全部 call_record 的 list accessor）。
     """
@@ -127,6 +131,7 @@ def create_agent_stream_fn(
                 record_sink=record_sink,
                 call_records=call_records,
                 call_records_sink=call_records_sink,
+                on_retry=stream_fn.on_retry,
             ))
         except Exception as exc:
             fallback_model = model if model is not None else stream_fn.model
@@ -134,6 +139,7 @@ def create_agent_stream_fn(
         return out
 
     stream_fn.client = client  # type: ignore[attr-defined]
+    stream_fn.on_retry = on_retry  # type: ignore[attr-defined]
     stream_fn.call_records = call_records  # type: ignore[attr-defined]
     stream_fn.model = ppai_backend._resolve_model(client, model or client.default_model)  # type: ignore[attr-defined]
     return stream_fn
@@ -240,6 +246,7 @@ async def _pump(
     record_sink: Optional[Dict[str, Any]],
     call_records: List[Dict[str, Any]],
     call_records_sink: Optional[List[Dict[str, Any]]],
+    on_retry: Optional[Callable[[dict], None]],
 ) -> None:
     """泵协程：把 pi_ai 上游事件 tee 进 out，流末收割 usage 建 call_record。
 
@@ -262,6 +269,18 @@ async def _pump(
     start_time = asyncio.get_running_loop().time()
     text_parts: List[str] = []
     retries = 0
+    retry_active = False
+
+    def notify(phase: str, delay: float = 0) -> None:
+        nonlocal retry_active
+        retry_active = phase in ("waiting", "connecting")
+        if on_retry is None:
+            return
+        try:
+            on_retry({"phase": phase, "attempt": retries, "max_retries": client.max_retries,
+                      "delay_ms": round(delay * 1000)})
+        except Exception:
+            logging.getLogger(__name__).exception("Agent retry progress callback failed")
 
     try:
         while True:
@@ -310,6 +329,8 @@ async def _pump(
                         # partial 是可变对象。先留住占位事件，避免把失败尝试写进 Agent 历史。
                         pending_start = event
                         continue
+                    if retry_active:
+                        notify("cleared")
                     if pending_start is not None:
                         out.push(pending_start)
                         pending_start = None
@@ -375,13 +396,17 @@ async def _pump(
                 start_time=start_time, content="".join(text_parts), error=classification,
             )
             if not retry:
+                if retry_active and can_replay and classification.retryable:
+                    notify("exhausted")
                 print(f"[{call_id}] Agent stream 失败: {call_record['error']}")
                 out.push(terminal_event)
                 return
 
             delay = max(client.retry_base_delay * (2 ** retries), retry_after_ms / 1000)
+            retries += 1
             print(f"[{call_id}] Agent stream {classification.kind}，"
-                  f"{delay}s 后重试 ({retries + 1}/{client.max_retries})")
+                  f"{delay}s 后重试 ({retries}/{client.max_retries})")
+            notify("waiting", delay)
             if not await _wait_for_retry(delay, signal):
                 if record_sink is not None:
                     record_sink.clear()
@@ -392,7 +417,7 @@ async def _pump(
                 )
                 out.push(pi_ai.ErrorEvent(reason="aborted", error=aborted))
                 return
-            retries += 1
+            notify("connecting")
 
     except Exception as exc:  # 保底：适配器绝不向上抛，编码为流内 error + failure record
         classification = classify_llm_error(exc)
@@ -411,6 +436,9 @@ async def _pump(
                 )
             except Exception:
                 pass
+    finally:
+        if retry_active:
+            notify("cleared")
 
 
 __all__ = ["create_agent_stream_fn"]

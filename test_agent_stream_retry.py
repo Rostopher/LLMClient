@@ -44,7 +44,7 @@ def test_retry_only_summary_after_tool_result(make_stream, tmp_path):
 
     requests = []
     executions = []
-    records, last = [], {}
+    records, last, progress = [], {}, []
 
     def handle(request):
         requests.append(json.loads(request.content))
@@ -61,7 +61,7 @@ def test_retry_only_summary_after_tool_result(make_stream, tmp_path):
         executions.append(tool_call_id)
         return AgentToolResult(content=[pi_ai.TextContent(text="evidence")])
 
-    fn = make_stream(handle, call_records_sink=records, record_sink=last)
+    fn = make_stream(handle, call_records_sink=records, record_sink=last, on_retry=progress.append)
     state = MutableAgentState(model=fn.model)
     state.tools = [AgentTool(name="lookup", description="Lookup", parameters={
         "type": "object", "properties": {}}, execute=lookup)]
@@ -71,6 +71,7 @@ def test_retry_only_summary_after_tool_result(make_stream, tmp_path):
     assert agent.state.messages[-1].stop_reason == "stop"
     assert agent.state.messages[-1].content[0].text == "summary"
     assert executions == ["lookup-1"]
+    assert [p["phase"] for p in progress] == ["waiting", "connecting", "cleared"]
     assert len(requests) == 3 and requests[1] == requests[2]
     assert requests[2]["messages"][-1]["content"] == "evidence"
     assert [r["status"] for r in records] == ["success", "failure", "success"]
@@ -90,11 +91,18 @@ async def _consume(fn, signal=None):
 
 @pytest.mark.parametrize("code, retries, expected", [(502, 2, 3), (502, 0, 1), (400, 2, 1)])
 def test_only_final_error_reaches_agent(make_stream, code, retries, expected):
-    fn = make_stream(lambda request: httpx.Response(code, text="failed"), max_retries=retries)
+    progress = []
+    fn = make_stream(lambda request: httpx.Response(code, text="failed"),
+                     max_retries=retries, on_retry=progress.append)
     events, result = asyncio.run(_consume(fn))
     assert [event.type for event in events] == ["error"]
     assert result.stop_reason == "error" and result.error_details.status == code
     assert [r["retry_count"] for r in fn.call_records] == list(range(expected))
+    if expected > 1:
+        assert [p["attempt"] for p in progress if p["phase"] == "waiting"] == [1, 2]
+        assert progress[-1]["phase"] == "exhausted"
+    else:
+        assert not progress
 
 
 def test_fallback_keeps_remaining_retry_budget(make_stream):
@@ -155,9 +163,12 @@ def test_abort_during_backoff(make_stream):
             asyncio.get_running_loop().call_later(0.05, signal.abort)
             return httpx.Response(429, headers={"Retry-After": "30"})
 
-        fn = make_stream(handle)
+        progress = []
+        fn = make_stream(handle, on_retry=progress.append)
         events, result = await asyncio.wait_for(_consume(fn, signal), timeout=2)
         assert result.stop_reason == events[-1].reason == "aborted"
+        assert [p["phase"] for p in progress] == ["waiting", "cleared"]
+        assert progress[0]["delay_ms"] == 30_000
         assert len(fn.call_records) == 1
 
     asyncio.run(run())
